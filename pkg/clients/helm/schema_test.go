@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/crossplane/crossplane-runtime/v2/pkg/logging"
@@ -14,7 +15,9 @@ import (
 	"k8s.io/client-go/rest"
 )
 
-func TestInstallSupportsHTTPReferencedValuesSchema(t *testing.T) {
+// TestInstallHTTPReferencedValuesSchema pins Helm's refusal to resolve external
+// $ref URLs in values.schema.json, which skipSchemaValidation bypasses.
+func TestInstallHTTPReferencedValuesSchema(t *testing.T) {
 	schemaServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/kubernetes-definitions.json" {
 			http.NotFound(w, r)
@@ -65,22 +68,46 @@ data:
 		},
 	}
 
-	cfg := &action.Configuration{}
-	install := action.NewInstall(cfg)
-	install.DryRunStrategy = action.DryRunClient
-	install.Namespace = "default"
-
-	hc := &client{
-		installClient: install,
+	type want struct {
+		errContains string
 	}
-
-	_, err := hc.Install("schema-ref-regression", chrt, map[string]interface{}{
-		"affinity": map[string]interface{}{
-			"nodeAffinity": map[string]interface{}{},
+	cases := map[string]struct {
+		skipSchemaValidation bool
+		want                 want
+	}{
+		"ExternalRefRejected": {
+			want: want{errContains: "external schema $ref resolution is not supported"},
 		},
-	}, nil, DeployOptions{})
-	if err != nil {
-		t.Fatalf("expected install to resolve HTTP schema reference: %v", err)
+		"ExternalRefSkipped": {
+			skipSchemaValidation: true,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			install := action.NewInstall(&action.Configuration{})
+			install.DryRunStrategy = action.DryRunClient
+			install.Namespace = "default"
+			install.SkipSchemaValidation = tc.skipSchemaValidation
+
+			hc := &client{installClient: install}
+
+			_, err := hc.Install("schema-ref-regression", chrt, map[string]interface{}{
+				"affinity": map[string]interface{}{
+					"nodeAffinity": map[string]interface{}{},
+				},
+			}, nil, DeployOptions{})
+
+			got := ""
+			if err != nil && strings.Contains(err.Error(), tc.want.errContains) {
+				got = tc.want.errContains
+			}
+			if diff := cmp.Diff(tc.want.errContains, got); diff != "" {
+				t.Errorf("Install(...): -want error containing, +got: %v\n%s", err, diff)
+			}
+			if tc.want.errContains == "" && err != nil {
+				t.Errorf("Install(...): unexpected error: %v", err)
+			}
+		})
 	}
 }
 

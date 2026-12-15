@@ -317,7 +317,7 @@ func TestPullChart_OCIDigestServedFromCache(t *testing.T) {
 	repository := "oci://" + host + "/charts"
 
 	isolateRegistryCredentials(t)
-	pushClient, err := helmregistry.NewClient(helmregistry.ClientOptPlainHTTP(), helmregistry.ClientOptBasicAuth(username, password))
+	pushClient, err := helmregistry.NewClient(helmregistry.ClientOptPlainHTTP(), helmregistry.ClientOptBasicAuthAllHosts(username, password))
 	if err != nil {
 		t.Fatalf("helmregistry.NewClient(...) for push setup: unexpected error: %v", err)
 	}
