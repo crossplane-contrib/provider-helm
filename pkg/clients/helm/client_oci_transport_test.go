@@ -185,7 +185,7 @@ func TestOCIRegistryPull_WithLogin(t *testing.T) {
 		defer srv.Close()
 		host := srv.Listener.Addr().String()
 
-		pushClient, err := helmregistry.NewClient(helmregistry.ClientOptPlainHTTP(), helmregistry.ClientOptBasicAuth(username, password))
+		pushClient, err := helmregistry.NewClient(helmregistry.ClientOptPlainHTTP(), helmregistry.ClientOptBasicAuthAllHosts(username, password))
 		if err != nil {
 			t.Fatalf("helmregistry.NewClient(...) for push setup: unexpected error: %v", err)
 		}
@@ -216,7 +216,7 @@ func TestOCIRegistryPull_WithLogin(t *testing.T) {
 		if err != nil {
 			t.Fatalf("httpClientTrustingCABundle(...): unexpected error: %v", err)
 		}
-		pushClient, err := helmregistry.NewClient(helmregistry.ClientOptHTTPClient(trusting), helmregistry.ClientOptBasicAuth(username, password))
+		pushClient, err := helmregistry.NewClient(helmregistry.ClientOptHTTPClient(trusting), helmregistry.ClientOptBasicAuthAllHosts(username, password))
 		if err != nil {
 			t.Fatalf("helmregistry.NewClient(...) for push setup: unexpected error: %v", err)
 		}
