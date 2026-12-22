@@ -21,15 +21,15 @@ import (
 	"testing"
 
 	"github.com/crossplane/crossplane-runtime/v2/pkg/errors"
+	"github.com/crossplane/crossplane-runtime/v2/pkg/test"
+	xpv2 "github.com/crossplane/crossplane/apis/v2/core/v2"
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-containerregistry/pkg/authn"
 	corev1 "k8s.io/api/core/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-
-	"github.com/crossplane/crossplane-runtime/v2/pkg/test"
-	xpv2 "github.com/crossplane/crossplane/apis/v2/core/v2"
 
 	clusterv1beta1 "github.com/crossplane-contrib/provider-helm/apis/cluster/release/v1beta1"
 	namespacedv1beta1 "github.com/crossplane-contrib/provider-helm/apis/namespaced/release/v1beta1"
@@ -447,6 +447,94 @@ func TestKeychainScope(t *testing.T) {
 			got := keychainScope(tc.url, tc.repository, tc.chartName)
 			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("keychainScope() -want, +got:\n%s", diff)
+			}
+		})
+	}
+}
+
+type mockCredHelper struct {
+	username string
+	secret   string
+	err      error
+}
+
+func (m mockCredHelper) Get(_ string) (string, string, error) {
+	return m.username, m.secret, m.err
+}
+
+type mockKeychain struct {
+	auth authn.Authenticator
+	err  error
+}
+
+func (m mockKeychain) Resolve(_ authn.Resource) (authn.Authenticator, error) {
+	return m.auth, m.err
+}
+
+func TestResolveCredentialsFromKeychain(t *testing.T) {
+	ref, err := parseRegistryReference("oci://example.azurecr.io/helm/private/my-chart")
+	if err != nil {
+		t.Fatalf("parseRegistryReference(): unexpected error: %v", err)
+	}
+
+	cases := map[string]struct {
+		keychain authn.Keychain
+		want     *helmClient.RepoCreds
+	}{
+		"DockerHelperIdentityToken": {
+			// Mirrors docker-credential-acr-env returning username "<token>" and an ACR refresh token.
+			keychain: authn.NewKeychainFromHelper(mockCredHelper{
+				username: "<token>",
+				secret:   "acr-refresh-token",
+			}),
+			want: &helmClient.RepoCreds{
+				Username:      "<token>",
+				IdentityToken: "acr-refresh-token",
+			},
+		},
+		"AuthConfigIdentityTokenOnly": {
+			keychain: mockKeychain{
+				auth: authn.FromConfig(authn.AuthConfig{
+					IdentityToken: "docker-config-identity-token",
+				}),
+			},
+			want: &helmClient.RepoCreds{
+				IdentityToken: "docker-config-identity-token",
+			},
+		},
+		"UsernameAndPassword": {
+			keychain: authn.NewKeychainFromHelper(mockCredHelper{
+				username: testUsername,
+				secret:   testPassword,
+			}),
+			want: &helmClient.RepoCreds{
+				Username: testUsername,
+				Password: testPassword,
+			},
+		},
+		"Anonymous": {
+			keychain: mockKeychain{
+				auth: authn.Anonymous,
+			},
+			want: &helmClient.RepoCreds{},
+		},
+		"ResolveErrorReturnsEmptyCreds": {
+			keychain: mockKeychain{
+				err: errBoom,
+			},
+			want: &helmClient.RepoCreds{},
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			resolver := NewResolver(&test.MockClient{})
+			got, err := resolver.resolveCredentialsFromKeychain(context.Background(), tc.keychain, ref.Context())
+			if err != nil {
+				t.Fatalf("resolveCredentialsFromKeychain(): unexpected error: %v", err)
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("resolveCredentialsFromKeychain(): -want, +got:\n%s", diff)
 			}
 		})
 	}
