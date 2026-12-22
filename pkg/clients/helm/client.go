@@ -48,6 +48,7 @@ import (
 	release "helm.sh/helm/v4/pkg/release/v1"
 	repo "helm.sh/helm/v4/pkg/repo/v1"
 	"k8s.io/client-go/rest"
+	"oras.land/oras-go/v2/registry/remote/auth"
 	ktype "sigs.k8s.io/kustomize/api/types"
 
 	clusterv1beta1 "github.com/crossplane-contrib/provider-helm/apis/cluster/release/v1beta1"
@@ -160,6 +161,7 @@ type client struct {
 
 	getters               getter.Providers
 	registryClient        *registry.Client
+	registryHTTPClient    *http.Client
 	contentCache          string
 	insecureSkipTLSVerify bool
 	plainHTTP             bool
@@ -198,7 +200,16 @@ func NewClient(log logging.Logger, restConfig *rest.Config, argAppliers ...ArgsA
 		return nil, errors.Wrap(err, errFailedToInitActionConfig)
 	}
 
-	rc, err := newRegistryClient(log, args)
+	var regHTTPClient *http.Client
+	if len(args.CABundle) > 0 || args.InsecureSkipTLSVerify {
+		var err error
+		regHTTPClient, err = registryHTTPClient(log, args.CABundle, args.InsecureSkipTLSVerify)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	rc, err := newRegistryClient(args.PlainHTTP, regHTTPClient)
 	if err != nil {
 		return nil, err
 	}
@@ -308,6 +319,7 @@ func NewClient(log logging.Logger, restConfig *rest.Config, argAppliers ...ArgsA
 
 		getters:               getter.All(&cli.EnvSettings{ContentCache: chartContentCache}),
 		registryClient:        rc,
+		registryHTTPClient:    regHTTPClient,
 		contentCache:          chartContentCache,
 		insecureSkipTLSVerify: args.InsecureSkipTLSVerify,
 		plainHTTP:             args.PlainHTTP,
@@ -315,22 +327,19 @@ func NewClient(log logging.Logger, restConfig *rest.Config, argAppliers ...ArgsA
 	}, nil
 }
 
-// newRegistryClient builds the OCI registry client that every pull shares
-// (actionConfig.RegistryClient). Helm v4's OCI getter uses a preset registry
-// client as-is, so the Pull action's PlainHTTP and InsecureSkipTLSVerify
-// never reach it: they are applied here, together with the CABundle.
-func newRegistryClient(log logging.Logger, args *Args) (*registry.Client, error) {
-	opts := []registry.ClientOption{}
-	if args.PlainHTTP {
+// newRegistryClient builds an OCI registry client configured with the
+// release's transport settings (PlainHTTP, CABundle, InsecureSkipTLSVerify)
+// and any additional options. Helm v4's OCI getter uses a preset registry
+// client as-is, so transport options must be applied here.
+func newRegistryClient(plainHTTP bool, httpClient *http.Client, extraOpts ...registry.ClientOption) (*registry.Client, error) {
+	opts := make([]registry.ClientOption, 0, 2+len(extraOpts))
+	if plainHTTP {
 		opts = append(opts, registry.ClientOptPlainHTTP())
 	}
-	if len(args.CABundle) > 0 || args.InsecureSkipTLSVerify {
-		httpClient, err := registryHTTPClient(log, args.CABundle, args.InsecureSkipTLSVerify)
-		if err != nil {
-			return nil, err
-		}
+	if httpClient != nil {
 		opts = append(opts, registry.ClientOptHTTPClient(httpClient))
 	}
+	opts = append(opts, extraOpts...)
 	rc, err := registry.NewClient(opts...)
 	if err != nil {
 		return nil, errors.Wrap(err, errFailedToCreateRegistryClient)
@@ -481,8 +490,8 @@ func sweepStaleCABundles(now time.Time) {
 }
 
 // newChartDownloader builds a downloader wired to helm's content-addressed
-// chart cache.
-func (hc *client) newChartDownloader(creds *RepoCreds) *downloader.ChartDownloader {
+// chart cache and the given OCI registry client.
+func (hc *client) newChartDownloader(creds *RepoCreds, rc *registry.Client) *downloader.ChartDownloader {
 	return &downloader.ChartDownloader{
 		Out:     io.Discard,
 		Verify:  downloader.VerifyNever,
@@ -492,9 +501,9 @@ func (hc *client) newChartDownloader(creds *RepoCreds) *downloader.ChartDownload
 			getter.WithInsecureSkipVerifyTLS(hc.insecureSkipTLSVerify),
 			getter.WithPlainHTTP(hc.plainHTTP),
 			getter.WithTLSClientConfig("", "", hc.caFile),
-			getter.WithRegistryClient(hc.registryClient),
+			getter.WithRegistryClient(rc),
 		},
-		RegistryClient: hc.registryClient,
+		RegistryClient: rc,
 		ContentCache:   hc.contentCache,
 		Cache:          &downloader.DiskCache{Root: hc.contentCache},
 	}
@@ -506,7 +515,7 @@ func (hc *client) newChartDownloader(creds *RepoCreds) *downloader.ChartDownload
 // OCI registry, or the classic repository index), never reconstructed
 // filenames.
 func (hc *client) pullChart(chartUrl, chartName, chartVersion, chartRepo, chartDigest string, creds *RepoCreds) (string, error) {
-	dl := hc.newChartDownloader(creds)
+	dl := hc.newChartDownloader(creds, hc.registryClient)
 
 	switch {
 	case registry.IsOCI(chartUrl):
@@ -648,8 +657,12 @@ func (hc *client) pullOCIChart(dl *downloader.ChartDownloader, ref, version, dig
 		}
 	}
 
-	if err := hc.login(ref, creds); err != nil {
+	rc, err := hc.ociRegistryClient(ref, creds)
+	if err != nil {
 		return "", err
+	}
+	if rc != hc.registryClient {
+		dl = hc.newChartDownloader(creds, rc)
 	}
 	// helm validates the reference as it does for its own pulls. Next to a
 	// digest it rejects a tag or version that resolves to another digest and
@@ -662,20 +675,20 @@ func (hc *client) pullOCIChart(dl *downloader.ChartDownloader, ref, version, dig
 	pullRef := strings.TrimPrefix(pullURL.String(), registry.OCIScheme+"://")
 
 	if !pinned {
-		return hc.pullOCITagToCache(dl, ref, version, pullRef)
+		return hc.pullOCITagToCache(dl, rc, ref, version, pullRef)
 	}
 	if !digestAlone {
 		if chartFilePath, ok := hc.cachedChart(dl, digest); ok {
 			return chartFilePath, nil
 		}
 	}
-	return hc.pullOCIDigestToCache(dl, pullRef, digest)
+	return hc.pullOCIDigestToCache(dl, rc, pullRef, digest)
 }
 
 // pullOCITagToCache fetches the chart that the tag in pullRef points at,
 // keyed by the manifest digest the registry resolves the tag to.
-func (hc *client) pullOCITagToCache(dl *downloader.ChartDownloader, ref, version, pullRef string) (string, error) {
-	desc, err := hc.registryClient.Resolve(pullRef)
+func (hc *client) pullOCITagToCache(dl *downloader.ChartDownloader, rc *registry.Client, ref, version, pullRef string) (string, error) {
+	desc, err := rc.Resolve(pullRef)
 	if err != nil {
 		return "", errors.Wrap(err, errFailedToPullChart)
 	}
@@ -688,7 +701,7 @@ func (hc *client) pullOCITagToCache(dl *downloader.ChartDownloader, ref, version
 	if chartFilePath, ok := hc.cachedChart(dl, digest); ok {
 		return chartFilePath, nil
 	}
-	return hc.pullOCIDigestToCache(dl, ociRefAtDigest(pullRef, digest), digest)
+	return hc.pullOCIDigestToCache(dl, rc, ociRefAtDigest(pullRef, digest), digest)
 }
 
 // pullOCIDigestToCache pulls the chart at pullRef and stores it under digest.
@@ -701,12 +714,12 @@ func (hc *client) pullOCITagToCache(dl *downloader.ChartDownloader, ref, version
 // digest, so without this check and the reference validation before it a tag
 // smuggled into the chart name or URL would be cached under a digest it does
 // not have.
-func (hc *client) pullOCIDigestToCache(dl *downloader.ChartDownloader, pullRef, digest string) (string, error) {
+func (hc *client) pullOCIDigestToCache(dl *downloader.ChartDownloader, rc *registry.Client, pullRef, digest string) (string, error) {
 	key, ok := digestCacheKey(digest)
 	if !ok {
 		return "", errors.Errorf(errMalformedDigestTmpl, digest)
 	}
-	result, err := hc.registryClient.Pull(pullRef)
+	result, err := rc.Pull(pullRef)
 	if err != nil {
 		return "", errors.Wrap(err, errFailedToPullChart)
 	}
@@ -780,6 +793,47 @@ func digestCacheKey(digest string) ([sha256.Size]byte, bool) {
 	}
 	copy(key[:], sum)
 	return key, true
+}
+
+// ociRegistryClient returns the registry client to use for an OCI pull.
+// Username/password credentials use Helm's RegistryLogin path on the shared
+// client; identity tokens (such as ACR workload identity refresh tokens) are
+// passed directly to ORAS via ClientOptAuthorizer on a per-pull client so they
+// are exchanged as OAuth2 refresh tokens without writing to disk.
+func (hc *client) ociRegistryClient(ociRef string, creds *RepoCreds) (*registry.Client, error) {
+	if creds == nil {
+		return hc.registryClient, nil
+	}
+	if creds.Username != "" && creds.Password != "" {
+		if err := hc.login(ociRef, creds); err != nil {
+			return nil, err
+		}
+		return hc.registryClient, nil
+	}
+	if creds.IdentityToken == "" {
+		return hc.registryClient, nil
+	}
+
+	parsedURL, err := url.Parse(ociRef)
+	if err != nil {
+		return nil, errors.Wrap(err, errFailedToParseURL)
+	}
+
+	// ClientOptAuthorizer bypasses registry.NewClient's default authorizer
+	// construction, so we must wire the configured HTTP client (carrying any
+	// CABundle or InsecureSkipTLSVerify settings) onto the authorizer directly.
+	httpClient := hc.registryHTTPClient
+	if httpClient == nil {
+		httpClient = &http.Client{
+			Transport: registry.NewTransport(false),
+		}
+	}
+	authorizer := auth.Client{
+		Client:     httpClient,
+		Credential: auth.StaticCredential(parsedURL.Host, auth.Credential{RefreshToken: creds.IdentityToken}),
+		Cache:      auth.NewCache(),
+	}
+	return newRegistryClient(hc.plainHTTP, hc.registryHTTPClient, registry.ClientOptAuthorizer(authorizer))
 }
 
 // login logs in to an OCI registry before a pull. Helm v4's RegistryLogin.Run
